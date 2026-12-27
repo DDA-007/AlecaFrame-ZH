@@ -45,16 +45,38 @@ class OcrWorkerManager {
     };
   }
 
+  // Never queue a screen buffer. A regular path request can wait, but a
+  // timed screen probe is disposable as soon as another inference starts.
+  canProbe() {
+    return !this.closed && !this.active && !this.queue.length &&
+      !!this.worker?.ready && !this.worker.stopping &&
+      Date.now() >= this.cooldownUntil && this.freeMemory() >= this.minimumFreeBytes;
+  }
+
+  runProbe(pixels, region) {
+    if (!this.canProbe() || !Buffer.isBuffer(pixels) ||
+        !Number.isSafeInteger(region?.width) || !Number.isSafeInteger(region?.height) ||
+        region.width <= 0 || region.height <= 0 || region.width > 1920 || region.height > 1440 ||
+        pixels.length !== region.width * region.height) {
+      return Promise.resolve(limited("OCR probe is unavailable or malformed."));
+    }
+    return this.submit({ region }, pixels);
+  }
+
   run(imagePath, crop = null, extra = {}) {
+    return this.submit({ path: imagePath, crop, ...extra });
+  }
+
+  submit(input, pixels = null) {
     if (this.closed) return Promise.resolve(limited("OCR service stopped."));
-    const key = JSON.stringify({ path: imagePath, crop, ...extra });
+    const key = JSON.stringify(input);
     const duplicate = [this.active, ...this.queue].find(job => job?.key === key);
     if (duplicate) return duplicate.promise;
     if (this.queue.length >= 2) return Promise.resolve(limited("OCR queue is full; discard this old frame."));
     if (Date.now() < this.cooldownUntil || this.freeMemory() < this.minimumFreeBytes) {
       return Promise.resolve(limited("OCR paused to preserve available memory."));
     }
-    const job = { key, payload: { path: imagePath, crop, ...extra, id: ++this.sequence } };
+    const job = { key, pixels, payload: { ...input, id: ++this.sequence } };
     job.promise = new Promise(resolve => { job.resolve = resolve; });
     this.queue.push(job);
     this.pump().catch(error => {
@@ -184,9 +206,16 @@ class OcrWorkerManager {
             finished = true; clearTimeout(timer); resolve(result);
           };
           try {
-            slot.child.stdin.write(JSON.stringify(job.payload) + "\n", error => {
+            const onWrite = error => {
               if (error && this.worker === slot) this.stopWorker("PADDLE_PIPE_ERROR");
-            });
+            };
+            // Exactly one command is outstanding. Raw grayscale bytes follow
+            // the JSON line, without base64 expansion or a screenshot file.
+            slot.child.stdin.write(JSON.stringify(job.payload) + "\n", onWrite);
+            if (job.pixels) {
+              slot.child.stdin.write(job.pixels, onWrite);
+              job.pixels = null;
+            }
           } catch { this.stopWorker("PADDLE_PIPE_ERROR"); }
         });
         slot.completed++;

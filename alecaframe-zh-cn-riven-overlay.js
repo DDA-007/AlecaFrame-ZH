@@ -23,13 +23,6 @@
   const chatResultKey = "__alecaframeZhCnRivenChatOverlayResult";
   const chatActiveKey = "__alecaframeZhCnRivenChatOverlayActive";
   const maxAgeMs = 5000;
-  const nativeDiagnosticEndpoint = "http://127.0.0.1:38147/audit-riven-native";
-  const nativeGradeDiagnostics = Object.create(null);
-  const nativeHistoryDiagnostics = Object.create(null);
-  let lastChatNativeRaw = "";
-  let lastChatNativeProbeAt = 0;
-  let chatNativeHookInstalled = false;
-
   const nativeTraitIds = {
     "暴击伤害": "WeaponCritDamageMod",
     "暴击几率": "WeaponCritChanceMod",
@@ -81,139 +74,19 @@
     "对Infested伤害": "WeaponFactionDamageInfested"
   };
 
-  function getNativeRivenWeaponId(weaponName) {
-    const raw = String(weaponName || "").trim();
-    if (!raw) return "";
-    // The OCR bridge maps the Chinese display name to a Warframe item name
-    // (for example 沙皇 -> Zarr).  GetRivenHistoryData instead expects the
-    // riven service's internal uniqueID.  Resolve it through AlecaFrame's own
-    // GetRivenWeapons result, then keep the returned uniqueID untouched.
-    return raw;
-  }
-
-  function postNativeDiagnostic(payload) {
-    fetch(nativeDiagnosticEndpoint, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
-    }).catch(function () { });
-  }
-
-  // The native overlay OCR payload is unavailable in a Chinese game client,
-  // so inspect the already-used history response once per weapon instead.  It
-  // is diagnostic-only and never participates in rendering or requests.
-  function collectNativeHistoryGradeDiagnostic(nativeWeaponId, weaponName, history) {
-    const key = String(nativeWeaponId || "");
-    if (!key || nativeHistoryDiagnostics[key]) return;
-    nativeHistoryDiagnostics[key] = true;
-    let raw = "";
-    try { raw = JSON.stringify(history || {}); } catch (error) { raw = ""; }
-    postNativeDiagnostic({
-      capturedAt: Date.now(),
-      phase: "history-grade-readonly",
-      nativeWeaponId: key,
-      weaponName: String(weaponName || ""),
-      historyRaw: raw.slice(0, 500000)
-    });
-  }
-
-  // Do not use this raw payload for rendering: English OCR may be unavailable
-  // in the Chinese client.  It is captured once per stable card only to locate
-  // AlecaFrame's exact native grade/rawRandomValue fields.
-  function collectExactNativeGradeDiagnostic(nativePlugin, nativeWeaponId, card, finder) {
-    const key = nativeCardIdentity(nativeWeaponId, card);
-    if (nativeGradeDiagnostics[key] || !nativePlugin || typeof nativePlugin.GetRivenOverlayData !== "function") return;
-    nativeGradeDiagnostics[key] = true;
-    try {
-      nativePlugin.GetRivenOverlayData(function (success, raw) {
-        postNativeDiagnostic({
-          capturedAt: Date.now(), phase: "exact-grade-readonly", nativeWeaponId: nativeWeaponId,
-          cardIdentity: cardVisualIdentity(card), surname: card.rivenSurname || card.rivenName || "",
-          ocrTraits: (card.traits || []).filter(displayableTrait),
-          finderAttrs: finder.attrs,
-          nativeOverlaySuccess: !!success, nativeOverlayRaw: String(raw || "").slice(0, 200000)
-        });
-      });
-    } catch (error) {
-      postNativeDiagnostic({ capturedAt: Date.now(), phase: "exact-grade-readonly", nativeWeaponId: nativeWeaponId, cardIdentity: cardVisualIdentity(card), error: String(error && error.message || error) });
-    }
-  }
-
-  // A chat-linked riven is a native one-card overlay, unlike the Chinese OCR
-  // reroll comparison which always publishes a complete pair.  Capture the
-  // native response verbatim before deciding how to render it.  This is
-  // strictly read-only: it neither changes app.data nor the existing pair
-  // payload/cache, so the already-stable reroll overlay cannot be affected.
-  function collectChatNativeDiagnostic(nativePlugin, source) {
-    if (!nativePlugin || typeof nativePlugin.GetRivenOverlayData !== "function") return;
-    const now = Date.now();
-    if (now - lastChatNativeProbeAt < 300) return;
-    lastChatNativeProbeAt = now;
-    try {
-      nativePlugin.GetRivenOverlayData(function (success, raw) {
-        const rawText = String(raw || "");
-        const data = success ? parseNativeJson(rawText) : null;
-          const left = data && data.rivenLeft;
-          const right = data && data.rivenRight;
-          const leftVisible = !!(left && left.show && left.data);
-          const rightVisible = !!(right && right.show && right.data);
-          // Read the first distinct native reply verbatim even when Chinese UI
-          // makes the native English OCR report disabled or empty.  This is a
-          // diagnostic only: it cannot change the independent reroll path.
-          if (rawText === lastChatNativeRaw) return;
-          lastChatNativeRaw = rawText;
-          const classification = !success ? "native-call-failed"
-            : !data ? "invalid-or-empty-json"
-            : !data.enabled ? "disabled-or-empty"
-            : leftVisible && !rightVisible ? "single-left"
-            : rightVisible && !leftVisible ? "single-right"
-            : leftVisible && rightVisible ? "two-cards-reroll"
-            : "enabled-without-visible-card";
-          postNativeDiagnostic({
-            capturedAt: Date.now(),
-            phase: "chat-native-readonly",
-            source: String(source || "refresh"),
-            classification: classification,
-            enabled: !!(data && data.enabled),
-            leftVisible: leftVisible,
-            rightVisible: rightVisible,
-            visibleSide: leftVisible && !rightVisible ? "left" : rightVisible && !leftVisible ? "right" : null,
-            nativeOverlaySuccess: !!success,
-            nativeOverlayRaw: rawText.slice(0, 500000)
-          });
-      });
-    } catch (error) {
-      postNativeDiagnostic({ capturedAt: Date.now(), phase: "chat-native-readonly", source: String(source || "refresh"), error: String(error && error.message || error) });
-    }
-  }
-
-  // The original page registers its listener before this add-on is loaded.
-  // Wrapping refresh therefore misses a chat link when the native listener
-  // synchronously closes the overlay after returning enabled:false.  Attach an
-  // additional, read-only listener directly to the same event instead.
-  function installChatNativeEventDiagnostic() {
-    if (chatNativeHookInstalled) return;
-    const nativePlugin = window.plugin && typeof window.plugin.get === "function" ? window.plugin.get() : null;
-    const event = nativePlugin && nativePlugin.onRivenOverlayChange;
-    if (!event || typeof event.addListener !== "function") return;
-    try {
-      event.addListener(function () {
-        // Let the native event update its OCR state first, then sample its
-        // response.  The callback is diagnostic-only and never renders data.
-        setTimeout(function () { collectChatNativeDiagnostic(nativePlugin, "native-overlay-change"); }, 80);
-        setTimeout(function () { collectChatNativeDiagnostic(nativePlugin, "native-overlay-change-settled"); }, 550);
-      });
-      chatNativeHookInstalled = true;
-    } catch (error) {
-      postNativeDiagnostic({ capturedAt: Date.now(), phase: "chat-native-readonly", source: "native-overlay-change-install", error: String(error && error.message || error) });
-    }
-  }
-
   function canonicalNativeTraitName(text) {
     const value = String(text || "").replace(/\s+/g, "");
+    if (/^收起武器时弹匣每秒自动装填/.test(value)) return "收起时装填弹匣";
+    if (/^在重击时的近战伤害/.test(value)) return "重击伤害";
+    if (/^攻击范围/.test(value)) return "范围";
+    if (/^射速\/攻击速度/.test(value)) return "射速";
+    if (/^投射物速度/.test(value)) return "飞行速度";
+    if (/^额外连击数几率/.test(value)) return "连击数几率";
     if (/^(?:弹药效率|弹药使用效率)/.test(value)) return "弹药效率";
     if (/^(?:(?:收起(?:武器)?时|枪套(?:时)?|枪入套(?:时)?|(?:弹匣)?收起时)(?:弹匣)?(?:自动)?(?:装填|填装)(?:弹匣)?(?:速度)?|(?:弹匣)?(?:自动)?(?:装填|填装)(?:弹匣)?(?:速度)?(?:收起(?:武器)?时|枪套(?:时)?))/.test(value)) return "收起时装填弹匣";
     if (/^(?:弱点|弱点部位|弱点攻击)伤害/.test(value)) return "弱点伤害";
     if (/^弱点暴击(?:几率)?/.test(value)) return "弱点暴击几率";
-    if (/^(?:状态|触发)伤害/.test(value)) return "状态伤害";
+    if (/^(?:异常状态|状态|触发)伤害/.test(value)) return "状态伤害";
     if (/^重击(?:蓄力|预备|准备|起手)(?:速度|时间)/.test(value)) return "重击蓄力速度";
     if (/^(?:格挡|招架)角度/.test(value)) return "格挡角度";
     if (/^(?:下砸|猛击|震地)(?:攻击)?伤害/.test(value)) return "下砸伤害";
@@ -228,7 +101,7 @@
     if (/^多重/.test(value)) return "多重射击";
     if (/^穿透$/.test(value)) return "穿透";
     if (/^暴击伤害?$/.test(value)) return "暴击伤害";
-    if (/^暴击(?:几|几率)?$/.test(value)) return "暴击几率";
+    if (/^暴击(?:几|几率|率)?$/.test(value)) return "暴击几率";
     if (/^射速(?:（.*)?$/.test(value)) return "射速";
     if (/^触发时间/.test(value)) return "触发时间";
     if (/^触发/.test(value)) return "触发几率";
@@ -240,9 +113,9 @@
     if (/^(?:穿刺|穿透)伤害/.test(value)) return "穿刺伤害";
     if (/^(?:切割|斩击)伤害/.test(value)) return "切割伤害";
     if (/^[入>]?冲击伤害/.test(value)) return "冲击伤害";
-    if (/^(?:最大)?弹药(?:量|上限)?/.test(value)) return "最大弹药量";
-    if (/^(?:瞄准倍率|瞄准缩放|缩放)/.test(value)) return "瞄准倍率";
-    if (/^滑行暴击(?:几率)?/.test(value)) return "滑行暴击几率";
+    if (/^(?:最大弹药量?|弹药(?:量|上限|最大值))$/.test(value)) return "最大弹药量";
+    if (/^(?:瞄准倍率|瞄准缩放|缩放|变焦)/.test(value)) return "瞄准倍率";
+    if (/^滑行(?:攻击)?暴击(?:几率)?/.test(value)) return "滑行暴击几率";
     if (/^重击效率/.test(value)) return "重击效率";
     if (/^近战触发(?:几率)?/.test(value)) return "近战触发几率";
     if (/^(?:爆头|头部)暴击(?:几率)?/.test(value)) return "爆头暴击几率";
@@ -255,7 +128,7 @@
     if (/^对Infested(?:的)?伤害/i.test(value)) return "对Infested伤害";
     if (/^对(?:Orokin|奥罗金)(?:的)?伤害/i.test(value)) return "对Orokin伤害";
     if (/^对(?:Techrot|科腐者|科技细胞|科技腐化体)(?:的)?伤害/i.test(value)) return "对Techrot伤害";
-    if (/^对(?:Scaldra|斯卡尔德拉|斯卡尔德|斯卡尔达)(?:的)?伤害/i.test(value)) return "对Scaldra伤害";
+    if (/^对(?:Scaldra|炽蛇军|斯卡尔德拉|斯卡尔德|斯卡尔达)(?:的)?伤害/i.test(value)) return "对Scaldra伤害";
     return value;
   }
 
@@ -269,7 +142,13 @@
     "弹药效率": ["Ammo Efficiency"],
     "收起时装填弹匣": ["Magazine Reload While Holstered", "Magazine Reload When Holstered"],
     "状态伤害": ["Status Damage"],
-    "重击伤害": ["Heavy Attack Damage"],
+    "重击伤害": ["Heavy Attack Damage", "Melee Damage on Heavy Attack", "Melee Damage during Heavy Attack", "Melee Damage when Heavy Attacking"],
+    "重击效率": ["Heavy attack eff."],
+    "滑行暴击几率": ["Crit % on slide", "Critical Chance for Slide Attack"],
+    "飞行速度": ["Projectile Flight Speed"],
+    "连击数几率": ["Chance to get combo", "Chance for extra combo", "Additional Combo Count Chance"],
+    "最大弹药量": ["Ammo Maximum", "Max Ammo"],
+    "武器后坐力": ["Recoil"],
     "重击蓄力速度": ["Heavy Attack Windup Speed", "Heavy Attack Wind-Up Speed"],
     "格挡角度": ["Parry Angle"],
     "下砸伤害": ["Slam Damage", "Slam Attack Damage"],
@@ -334,12 +213,16 @@
     return positive.concat(negative);
   }
 
-  // Native results are cached by the immutable card identity, never by left/right
-  // screen position.  This prevents a delayed request for one card from being
-  // painted into the other card after the player changes selection.
-  const nativeCardCache = Object.create(null);
-  const nativeWeaponCache = Object.create(null);
-  let nativeRequestVersion = 0;
+  // Only the two visible cards and the current weapon need native data.
+  // An earlier lookup can finish after the next roll or a window close.
+  const nativeCardCache = new Map();
+  let activeWeapon = null;
+  const nativeTimeoutMs = 15000;
+
+  function clearNativeLookups() {
+    nativeCardCache.clear();
+    activeWeapon = null;
+  }
 
   function parseNativeJson(data) {
     try { return data ? JSON.parse(data) : null; } catch (error) { return null; }
@@ -349,11 +232,8 @@
     const traits = (card && card.traits || []).filter(displayableTrait).map(function (trait) {
       return [trait.sign, trait.value, trait.unit, canonicalNativeTraitName(trait.text)].join(":");
     }).sort().join("|");
-    return [String(card && (card.rivenSurname || card.rivenName) || "").toLowerCase(), traits].join("::");
-  }
-
-  function nativeCardIdentity(nativeWeaponId, card) {
-    return [nativeWeaponId, cardVisualIdentity(card)].join("::");
+    return [String(card && (card.weaponNameEnglishCandidate || card.weaponNameChinese) || "").toLowerCase(),
+      String(card && (card.rivenSurname || card.rivenName) || "").toLowerCase(), card?.rank, traits].join("::");
   }
 
   function finderFilters() {
@@ -379,12 +259,7 @@
   }
 
   function cachedNativeForCard(card) {
-    const visualKey = cardVisualIdentity(card);
-    const key = Object.keys(nativeCardCache).find(function (candidate) {
-      const record = nativeCardCache[candidate];
-      return record && record.native && cardVisualIdentity(record.card) === visualKey;
-    });
-    return key ? nativeCardCache[key].native : null;
+    return nativeCardCache.get(cardVisualIdentity(card))?.native || null;
   }
 
   function currentCardDataByKey(key) {
@@ -395,39 +270,22 @@
     });
   }
 
-  function applyNativeCardData(key, native) {
-    const cache = nativeCardCache[key];
-    if (!cache) return;
-    cache.native = native;
-    const visualKey = cardVisualIdentity(cache.card);
-    currentCardDataByKey(visualKey).forEach(function (side) {
-      const original = cache.card;
-      const payload = nativePayloadCard(original, key, native);
-      // Preserve native page structure; only replace the already-visible card
-      // content, without recreating either overlay half.
-      Object.keys(payload).forEach(function (field) { side.data[field] = payload[field]; });
-    });
-  }
-
-  function requestNativeCardData(nativePlugin, nativeWeaponId, card, history) {
-    const key = nativeCardIdentity(nativeWeaponId, card);
-    const existing = nativeCardCache[key];
-    if (existing && (existing.pending || existing.native)) return;
-    nativeCardCache[key] = { card: card, pending: true, native: null, requestVersion: ++nativeRequestVersion };
-    const requestVersion = nativeCardCache[key].requestVersion;
-    invokeNativeFinder(nativePlugin, nativeWeaponId, card, history, function (finder) {
-      const record = nativeCardCache[key];
-      if (!record || record.requestVersion !== requestVersion) return;
-      record.pending = false;
-      const native = {
-        attrs: finder.attrs,
-        similarRivens: finder.similarRivens,
-        history: history,
-        goodRollData: history.goodRollData && typeof history.goodRollData === "object"
-          ? history.goodRollData : { goodAttrs: [], acceptedBadAttrs: [] }
+  function requestNativeCardData(nativePlugin, weapon, card) {
+    const key = cardVisualIdentity(card);
+    const existing = nativeCardCache.get(key);
+    if (existing && (existing.native || Date.now() - existing.requestedAt < nativeTimeoutMs)) return;
+    const record = { requestedAt: Date.now(), native: null };
+    nativeCardCache.set(key, record);
+    invokeNativeFinder(nativePlugin, weapon.nativeWeaponId, card, weapon.history, function (finder) {
+      if (activeWeapon !== weapon || nativeCardCache.get(key) !== record) return;
+      record.native = {
+        attrs: finder.attrs, similarRivens: finder.similarRivens,
+        history: weapon.history, goodRollData: weapon.history.goodRollData
       };
-      collectExactNativeGradeDiagnostic(nativePlugin, nativeWeaponId, card, native);
-      applyNativeCardData(key, native);
+      currentCardDataByKey(key).forEach(function (side) {
+        const payload = nativePayloadCard(card, key, record.native);
+        Object.keys(payload).forEach(function (field) { side.data[field] = payload[field]; });
+      });
     });
   }
 
@@ -435,34 +293,54 @@
     const parsed = payload && payload.parsed || {};
     const cards = Array.isArray(parsed.cards) ? parsed.cards.filter(function (card) {
       return card && card.rivenSurname && Array.isArray(card.traits) && card.traits.some(displayableTrait);
-    }) : [];
-    const weaponName = String((cards[0] || {}).weaponNameEnglishCandidate || parsed.weaponNameEnglishCandidate || "").trim();
-    if (!weaponName || !cards.length) return;
+    }).slice(0, 2) : [];
+    const weaponName = String(cards[0]?.weaponNameEnglishCandidate || parsed.weaponNameEnglishCandidate || "").trim();
+    if (!weaponName || !cards.length) return clearNativeLookups();
     const nativePlugin = window.plugin && typeof window.plugin.get === "function" ? window.plugin.get() : null;
     if (!nativePlugin || typeof nativePlugin.GetRivenWeapons !== "function" || typeof nativePlugin.GetRivenHistoryData !== "function" || typeof nativePlugin.FinderRivenAttrsJustChanged !== "function") return;
-    const subscriptionStatus = typeof window.getSubscriptionStatus === "function" ? String(window.getSubscriptionStatus() || "None") : "None";
-    const cached = nativeWeaponCache[weaponName.toLowerCase()];
-    const start = function (context) {
-      cards.forEach(function (card) { requestNativeCardData(nativePlugin, context.nativeWeaponId, card, context.history); });
-    };
-    if (cached && cached.history && cached.nativeWeaponId) { start(cached); return; }
-    nativePlugin.GetRivenWeapons(weaponName, function (searchSuccess, searchData) {
-      const matches = parseNativeJson(searchData);
-      const normalized = weaponName.toLowerCase();
-      const match = (Array.isArray(matches) ? matches : []).find(function (item) {
-        return String(item && item.name || "").toLowerCase() === normalized;
-      }) || (Array.isArray(matches) ? matches : [])[0];
-      const nativeWeaponId = String(match && match.uniqueID || "").trim();
-      if (!searchSuccess || !nativeWeaponId) return;
-      nativePlugin.GetRivenHistoryData(nativeWeaponId, subscriptionStatus, function (success, data) {
-        const history = success ? parseNativeJson(data) : null;
-        if (!history || !Array.isArray(history.attrs)) return;
-        collectNativeHistoryGradeDiagnostic(nativeWeaponId, weaponName, history);
-        const context = { nativeWeaponId: nativeWeaponId, history: history };
-        nativeWeaponCache[weaponName.toLowerCase()] = context;
-        start(context);
+    const subscription = typeof window.getSubscriptionStatus === "function" ? String(window.getSubscriptionStatus() || "None") : "None";
+    const normalized = weaponName.toLowerCase();
+    if (activeWeapon && (activeWeapon.name !== normalized || activeWeapon.subscription !== subscription ||
+        (!activeWeapon.history && Date.now() - activeWeapon.requestedAt >= nativeTimeoutMs))) clearNativeLookups();
+    const keep = new Set(cards.map(cardVisualIdentity));
+    for (const key of nativeCardCache.keys()) if (!keep.has(key)) nativeCardCache.delete(key);
+
+    function start(weapon) {
+      weapon.cards.forEach(card => requestNativeCardData(nativePlugin, weapon, card));
+    }
+    if (activeWeapon) {
+      activeWeapon.cards = cards;
+      if (activeWeapon.history) start(activeWeapon);
+      return;
+    }
+
+    const weapon = { name: normalized, subscription, cards, requestedAt: Date.now() };
+    activeWeapon = weapon;
+    try {
+      nativePlugin.GetRivenWeapons(weaponName, function (searchSuccess, searchData) {
+        if (activeWeapon !== weapon) return;
+        const matches = searchSuccess ? parseNativeJson(searchData) : null;
+        const match = Array.isArray(matches) && matches.find(function (item) {
+          return String(item && item.name || "").toLowerCase() === normalized;
+        });
+        weapon.nativeWeaponId = String(match?.uniqueID || "").trim();
+        if (!weapon.nativeWeaponId) return clearNativeLookups();
+        try {
+          nativePlugin.GetRivenHistoryData(weapon.nativeWeaponId, subscription, function (success, data) {
+            if (activeWeapon !== weapon) return;
+            const history = success ? parseNativeJson(data) : null;
+            if (!Array.isArray(history?.attrs)) return clearNativeLookups();
+            // Price history can dominate the native response. Grading only
+            // needs the stat names and the good-roll definitions.
+            weapon.history = {
+              attrs: history.attrs.filter(Boolean).map(({ name, internalName }) => ({ name, internalName })),
+              goodRollData: history.goodRollData || { goodAttrs: [], acceptedBadAttrs: [] }
+            };
+            start(weapon);
+          });
+        } catch { if (activeWeapon === weapon) clearNativeLookups(); }
       });
-    });
+    } catch { if (activeWeapon === weapon) clearNativeLookups(); }
   }
 
   function readPayload() {
@@ -547,58 +425,18 @@
     "光束距离": "Beam Length",
     "射线距离": "Beam Length",
     "自伤减免": "Self Damage Reduction",
-    "触发时间": "Status Duration"
+    "触发时间": "Status Duration",
+    "武器后坐力": "Weapon Recoil",
+    "连击持续时间": "Combo Duration",
+    "连击数几率": "Combo Count Chance",
+    "对Grineer伤害": "Damage vs Grineer",
+    "对Corpus伤害": "Damage vs Corpus",
+    "对Infested伤害": "Damage vs Infested"
   };
 
   function canonicalDisplayTraitName(text) {
-    const value = String(text || "").replace(/\s+/g, "");
-    if (/^(?:弹药效率|弹药使用效率)/.test(value)) return "弹药效率";
-    if (/^(?:(?:收起(?:武器)?时|枪套(?:时)?|枪入套(?:时)?|(?:弹匣)?收起时)(?:弹匣)?(?:自动)?(?:装填|填装)(?:弹匣)?(?:速度)?|(?:弹匣)?(?:自动)?(?:装填|填装)(?:弹匣)?(?:速度)?(?:收起(?:武器)?时|枪套(?:时)?))/.test(value)) return "收起时装填弹匣";
-    if (/^(?:弱点|弱点部位|弱点攻击)伤害/.test(value)) return "弱点伤害";
-    if (/^弱点暴击(?:几率)?/.test(value)) return "弱点暴击几率";
-    if (/^(?:状态|触发)伤害/.test(value)) return "状态伤害";
-    if (/^重击(?:蓄力|预备|准备|起手)(?:速度|时间)/.test(value)) return "重击蓄力速度";
-    if (/^(?:格挡|招架)角度/.test(value)) return "格挡角度";
-    if (/^(?:下砸|猛击|震地)(?:攻击)?伤害/.test(value)) return "震地伤害";
-    if (/^(?:重击|重攻击|重击攻击)伤害/.test(value)) return "重击伤害";
-    if (/^(?:毒氣|毒气)伤害/.test(value)) return "毒气伤害";
-    if (/^腐蚀伤害/.test(value)) return "腐蚀伤害";
-    if (/^病毒伤害/.test(value)) return "病毒伤害";
-    if (/^辐射伤害/.test(value)) return "辐射伤害";
-    if (/^爆炸伤害/.test(value)) return "爆炸伤害";
-    if (/^磁力伤害/.test(value)) return "磁力伤害";
-    // The dim, unselected card is frequently clipped by Paddle.  These are
-    // spelling fragments of the same stat, not distinct traits.
-    if (/^弹(?:匣(?:容|容量)?|厘|便容量?)/.test(value)) return "弹匣容量";
-    if (/^多重/.test(value)) return "多重射击";
-    if (/^穿透$/.test(value)) return "穿透";
-    if (/^暴击伤害?$/.test(value)) return "暴击伤害";
-    if (/^暴击(?:几|几率)?$/.test(value)) return "暴击几率";
-    if (/^伤害$/.test(value)) return "伤害";
-    if (/^射速(?:（.*)?$/.test(value)) return "射速";
-    if (/^触发时间/.test(value)) return "触发时间";
-    if (/^触发/.test(value)) return "触发几率";
-    if (/^装填/.test(value)) return "装填速度";
-    if (/^毒素伤害/.test(value)) return "毒素伤害";
-    if (/^(?:火焰|火)伤害/.test(value)) return "火焰伤害";
-    if (/^(?:寒冷|冰冻|冰)伤害/.test(value)) return "寒冷伤害";
-    if (/^(?:电击|电)伤害/.test(value)) return "电击伤害";
-    if (/^(?:穿刺|穿透)伤害/.test(value)) return "穿刺伤害";
-    if (/^(?:切割|斩击)伤害/.test(value)) return "切割伤害";
-    if (/^[入>]?冲击伤害/.test(value)) return "冲击伤害";
-    if (/^(?:最大)?弹药(?:量|上限)?/.test(value)) return "最大弹药量";
-    if (/^(?:瞄准倍率|瞄准缩放|缩放)/.test(value)) return "瞄准倍率";
-    if (/^滑行暴击(?:几率)?/.test(value)) return "滑行暴击几率";
-    if (/^重击效率/.test(value)) return "重击效率";
-    if (/^近战触发(?:几率)?/.test(value)) return "近战触发几率";
-    if (/^(?:爆头|头部)暴击(?:几率)?/.test(value)) return "爆头暴击几率";
-    if (/^(?:处决|终结)伤害/.test(value)) return "处决伤害";
-    if (/^(?:光束|射线)距离/.test(value)) return "光束距离";
-    if (/^自伤减免/.test(value)) return "自伤减免";
-    if (/^对(?:Orokin|奥罗金)(?:的)?伤害/i.test(value)) return "对Orokin伤害";
-    if (/^对(?:Techrot|科腐者|科技细胞|科技腐化体)(?:的)?伤害/i.test(value)) return "对Techrot伤害";
-    if (/^对(?:Scaldra|斯卡尔德拉|斯卡尔德|斯卡尔达)(?:的)?伤害/i.test(value)) return "对Scaldra伤害";
-    return value;
+    const canonical = canonicalNativeTraitName(text);
+    return canonical === "下砸伤害" ? "震地伤害" : canonical;
   }
 
   function readChatPayload() {
@@ -627,7 +465,9 @@
     const value = trait && typeof trait.value === "number" ? trait.value : "?";
     const unit = trait && trait.unit || "";
     const text = trait && trait.text || "未知词条";
-    return escapeHtml(sign + value + unit + " " + text);
+    const faction = { "对Orokin伤害": "对奥罗金的伤害", "对Techrot伤害": "对科腐者的伤害",
+      "对Scaldra伤害": "对炽蛇军的伤害" }[text] || text;
+    return escapeHtml((unit === "x" ? "×" + value : sign + value + unit) + " " + faction);
   }
 
   // Defense in depth: render only a signed Chinese stat that has a known
@@ -828,8 +668,11 @@
   function hideNativeApp() {
     const app = window.rivenOverlayApp;
     if (!app || !app.data) return;
-    if (app.data.rivenLeft) app.data.rivenLeft.show = false;
-    if (app.data.rivenRight) app.data.rivenRight.show = false;
+    for (const side of [app.data.rivenLeft, app.data.rivenRight]) {
+      if (!side?.data?.__zhNativeKey) continue;
+      side.show = false;
+      side.data.similarRivens = [];
+    }
   }
 
   function activateNativeOverlay() {
@@ -844,19 +687,8 @@
         // Never permit a late original OCR call to replace the fresh Chinese
         // result with partial or duplicated raw traits.
         if (lastPayloadAt && Date.now() - lastPayloadAt <= maxAgeMs) return;
-        const nativePlugin = window.plugin && typeof window.plugin.get === "function" ? window.plugin.get() : null;
-        // Keep the native callback installed for chat links; a linked riven is
-        // opened by the plugin's onRivenOverlayChange event rather than by the
-        // Chinese comparison publisher.  The probe below only records that
-        // result and leaves original native drawing untouched.
-        collectChatNativeDiagnostic(nativePlugin, "native-refresh");
         if (typeof app.__alecaframeZhCnNativeRefresh === "function") {
-          const response = app.__alecaframeZhCnNativeRefresh.apply(app, arguments);
-          // GetRivenOverlayData in the native refresh is asynchronous.  Probe
-          // once after it has populated Vue's data so the first chat-link
-          // notification is also recorded.
-          setTimeout(function () { collectChatNativeDiagnostic(nativePlugin, "native-refresh-settled"); }, 350);
-          return response;
+          return app.__alecaframeZhCnNativeRefresh.apply(app, arguments);
         }
       };
     }
@@ -875,7 +707,6 @@
   let lastRenderedPayloadAt = 0;
   function refreshNativeLayout() {
     activateNativeOverlay();
-    installChatNativeEventDiagnostic();
     const payload = readPayload() || readChatPayload();
     if (payload) {
       lastPayloadAt = payload.updatedAt || Date.now();
@@ -889,6 +720,7 @@
       return true;
     }
     if (lastPayloadAt && Date.now() - lastPayloadAt > maxAgeMs) {
+      clearNativeLookups();
       hideNativeApp();
       lastPayloadAt = 0;
       lastRenderedPayloadAt = 0;

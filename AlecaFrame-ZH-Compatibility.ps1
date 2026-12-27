@@ -216,6 +216,45 @@ function Restore-OfficialFiles {
     }
 }
 
+# Keep optional dependencies and preferences outside the Git checkout.
+function Get-AlecaFrameOcrRuntimeRoot {
+    param([Parameter(Mandatory)][string]$ProjectRoot, [switch]$ForInstall)
+    $current = Join-Path $env:LOCALAPPDATA 'AlecaFrame-ZH-Patch\OcrRuntime'
+    $legacy = Join-Path $ProjectRoot '.tools'
+    if (-not $ForInstall -and
+        -not (Test-AlecaFramePaddleModels (Join-Path $current 'paddleocr-home')) -and
+        (Test-Path -LiteralPath (Join-Path $legacy 'python311-portable\python.exe') -PathType Leaf) -and
+        (Test-AlecaFramePaddleModels (Join-Path $legacy 'paddleocr-home'))) {
+        return $legacy
+    }
+    return $current
+}
+
+function Get-AlecaFrameSettingsPath {
+    param([Parameter(Mandatory)][string]$ProjectRoot)
+    # An earlier install may already have a preference beside the launcher.
+    $legacy = Join-Path $ProjectRoot 'AlecaFrame-ZH.settings.json'
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+    $root = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\').ToLowerInvariant()
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($root))).Replace('-', '') }
+    finally { $hash.Dispose() }
+    return Join-Path $env:LOCALAPPDATA "AlecaFrame-ZH-Patch\Settings\$key.json"
+}
+
+# Check data files without starting Python or triggering a download at login.
+function Test-AlecaFramePaddleModels {
+    param([Parameter(Mandatory)][string]$CacheRoot)
+    $modelRoot = Join-Path $CacheRoot '.paddleocr\whl'
+    foreach ($folder in @('det\ch\ch_PP-OCRv4_det_infer','rec\ch\ch_PP-OCRv4_rec_infer','cls\ch_ppocr_mobile_v2.0_cls_infer')) {
+        foreach ($name in @('inference.pdmodel','inference.pdiparams')) {
+            $file = Get-Item -LiteralPath (Join-Path (Join-Path $modelRoot $folder) $name) -ErrorAction SilentlyContinue
+            if (-not $file -or $file.PSIsContainer -or $file.Length -eq 0) { return $false }
+        }
+    }
+    return $true
+}
+
 function New-AlecaFrameOcrJob {
     param([int]$HelperProcessId, [uint64]$MemoryLimitBytes)
     if (-not ('AlecaFrameOcrJob' -as [type])) {

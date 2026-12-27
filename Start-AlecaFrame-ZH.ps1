@@ -39,9 +39,10 @@ $inventoryImagesSource = Join-Path $PSScriptRoot "alecaframe-zh-cn-inventory-ima
 $relicOcrServerSource = Join-Path $PSScriptRoot "alecaframe-relic-ocr-server.js"
 $relicOcrWorkerSource = Join-Path $PSScriptRoot "Invoke-AlecaFrame-RelicChineseOcr.ps1"
 $paddleRewardWorkerSource = Join-Path $PSScriptRoot "alecaframe-paddle-reward-worker.py"
-$paddlePythonSource = Join-Path $PSScriptRoot ".tools\python311-portable\python.exe"
-$localNodeSource = Join-Path $PSScriptRoot ".tools\node\node.exe"
-$ocrSettingsPath = Join-Path $PSScriptRoot "AlecaFrame-ZH.settings.json"
+$ocrRuntimeRoot = Get-AlecaFrameOcrRuntimeRoot -ProjectRoot $PSScriptRoot
+$paddlePythonSource = Join-Path $ocrRuntimeRoot "python311-portable\python.exe"
+$localNodeSource = Join-Path $ocrRuntimeRoot "node\node.exe"
+$ocrSettingsPath = Get-AlecaFrameSettingsPath -ProjectRoot $PSScriptRoot
 $relicCaptureSource = Join-Path $PSScriptRoot "Capture-AlecaFrame-WarframeScreen.ps1"
 $relicOcrStateRoot = Join-Path $stateRoot "RelicChineseOcr"
 
@@ -53,7 +54,7 @@ function Write-LauncherLog {
 }
 
 function Get-RelicOcrEnabled {
-    param([bool]$DefaultEnabled = $true)
+    param([bool]$DefaultEnabled = $false)
     if (-not (Test-Path -LiteralPath $ocrSettingsPath)) { return $DefaultEnabled }
     try {
         $settings = Get-Content -LiteralPath $ocrSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -69,13 +70,15 @@ function Get-RelicOcrEnabled {
 }
 
 function Test-RelicOcrPrerequisites {
-    $nodeAvailable = (Test-Path -LiteralPath $localNodeSource) -or $null -ne (Get-Command node -ErrorAction SilentlyContinue)
-    if (-not $nodeAvailable) { return $false }
+    if (-not (Test-Path -LiteralPath $localNodeSource -PathType Leaf) -and
+        -not (Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) { return $false }
+    $packages = Join-Path (Split-Path -Parent $paddlePythonSource) 'Lib\site-packages'
     foreach ($path in @($relicOcrServerSource, $relicOcrWorkerSource, $relicCaptureSource, $paddleRewardWorkerSource, $paddlePythonSource,
-        (Join-Path $PSScriptRoot 'alecaframe-ocr-worker-manager.js'))) {
-        if (-not (Test-Path -LiteralPath $path)) { return $false }
+        (Join-Path $PSScriptRoot 'alecaframe-ocr-worker-manager.js'), (Join-Path $packages 'paddle\__init__.py'),
+        (Join-Path $packages 'paddleocr\__init__.py'), (Join-Path $packages 'numpy\__init__.py'), (Join-Path $packages 'PIL\__init__.py'))) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
     }
-    return $true
+    return Test-AlecaFramePaddleModels -CacheRoot (Join-Path $ocrRuntimeRoot 'paddleocr-home')
 }
 
 function Find-OverwolfInstall {
@@ -515,8 +518,8 @@ function Start-RelicChineseOcrHelper {
         $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listeningConnection.OwningProcess)" `
             -ErrorAction SilentlyContinue
         if ($owner -and $owner.Name -eq "node.exe" -and
-            $owner.CommandLine -like "*alecaframe-relic-ocr-server.js*") {
-            Stop-AlecaFrameOcrHelper -HelperProcessId $listeningConnection.OwningProcess
+            $owner.CommandLine -and $owner.CommandLine.IndexOf($relicOcrServerSource, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Stop-AlecaFrameOcrHelper -ProjectRoot $PSScriptRoot -HelperProcessId $listeningConnection.OwningProcess
             Start-Sleep -Milliseconds 350
             Write-LauncherLog "Previous Chinese relic OCR helper stopped"
         }
@@ -526,7 +529,7 @@ function Start-RelicChineseOcrHelper {
     }
 
     New-Item -ItemType Directory -Path $relicOcrStateRoot -Force | Out-Null
-    $paddleCacheRoot = Join-Path $PSScriptRoot ".tools\paddleocr-home"
+    $paddleCacheRoot = Join-Path $ocrRuntimeRoot "paddleocr-home"
     New-Item -ItemType Directory -Path $paddleCacheRoot -Force | Out-Null
     $helperStdoutLog = Join-Path $relicOcrStateRoot "helper.out.log"
     $helperStderrLog = Join-Path $relicOcrStateRoot "helper.err.log"
@@ -542,11 +545,11 @@ function Start-RelicChineseOcrHelper {
     $script:ocrHostMemoryLimit = [uint64][math]::Max([double](2GB), [math]::Min([double](4GB), $physicalBytes / 8))
     try {
         # Paddle 2.x uses XDG_CACHE_HOME/HOME for its model cache rather than
-        # PADDLE_HOME alone. Keep all downloads inside this project.
+        # PADDLE_HOME alone. Use the same model store as the installer.
         $env:PADDLE_HOME = $paddleCacheRoot
         $env:XDG_CACHE_HOME = $paddleCacheRoot
-        $env:HOME = (Join-Path $PSScriptRoot ".tools")
-        $env:USERPROFILE = (Join-Path $PSScriptRoot ".tools")
+        $env:HOME = $ocrRuntimeRoot
+        $env:USERPROFILE = $ocrRuntimeRoot
         $env:ALECAFRAME_OCR_PRIVATE_LIMIT_MB = [string][math]::Floor($jobMemoryBytes / 1MB * 0.75)
         $env:ALECAFRAME_OCR_JOB_LEASE = $ocrJobLeasePath
         $helperArguments = @($relicOcrServerSource, $itemTranslationsSource, $relicOcrWorkerSource, $relicOcrStateRoot,
@@ -581,7 +584,8 @@ function Start-RelicChineseOcrHelper {
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         Start-Sleep -Milliseconds 250
         try {
-            if ((Invoke-RestMethod -Uri $healthUri -TimeoutSec 1).ready) {
+            $health = Invoke-RestMethod -Uri $healthUri -TimeoutSec 1
+            if ($health.ready -and $health.pid -eq $ocrHelperProcessId) {
                 Write-LauncherLog "Chinese relic OCR helper started"
                 return
             }
@@ -589,6 +593,52 @@ function Start-RelicChineseOcrHelper {
         catch { }
     }
     throw "中文遗物 OCR 服务启动失败。"
+}
+
+function Stop-SessionOcr {
+    if ($ocrJobHandle) {
+        $ocrJobHandle.Dispose()
+        $script:ocrJobHandle = $null
+    }
+    if ($ocrHelperProcessId) {
+        try { Stop-AlecaFrameOcrHelper -ProjectRoot $PSScriptRoot -HelperProcessId $ocrHelperProcessId }
+        catch { Write-LauncherLog "OCR helper cleanup failed: $($_.Exception.Message)" }
+        $script:ocrHelperProcessId = 0
+    }
+    if ($ocrJobLeasePath) {
+        foreach ($lease in @($ocrJobLeasePath, "$ocrJobLeasePath.capture")) {
+            Remove-Item -LiteralPath $lease -Force -ErrorAction SilentlyContinue
+        }
+        $script:ocrJobLeasePath = $null
+    }
+}
+
+function Start-OptionalRelicOcr {
+    param([bool]$Requested, [bool]$UiOnly)
+    if ($UiOnly) {
+        Write-LauncherLog "Chinese relic OCR skipped during UI-only compatibility experiment"
+        return $false
+    }
+    try {
+        if (-not $Requested) {
+            Write-LauncherLog "Chinese relic OCR disabled by saved setting or session default"
+            Stop-AlecaFrameOcrHelper -ProjectRoot $PSScriptRoot
+            return $false
+        }
+        if (-not (Test-RelicOcrPrerequisites)) {
+            throw 'OCR 前置组件缺失或未安装完整，请重新运行 安装OCR前置组件.cmd。'
+        }
+        Start-RelicChineseOcrHelper
+        return $true
+    }
+    catch {
+        $reason = $_.Exception.Message
+        try { Stop-SessionOcr }
+        catch { Write-Warning "OCR 清理未完成，请检查工作进程。$($_.Exception.Message)" }
+        Write-LauncherLog "Optional OCR unavailable: $reason"
+        Write-Warning "本次仅启动中文界面，OCR 不可用。$reason"
+        return $false
+    }
 }
 
 function Test-AlecaFrameInitializationLog {
@@ -875,22 +925,8 @@ try {
     }
     Write-LauncherLog "Starting AlecaFrame ZH for $($versionDirectory.Name)"
     Write-LauncherLog "Overwolf version: $((Get-Item -LiteralPath $overwolfExe).VersionInfo.FileVersion)"
-    $relicOcrRequested = Get-RelicOcrEnabled -DefaultEnabled:(-not $validationReportOnly)
-    $relicOcrAvailable = Test-RelicOcrPrerequisites
-    $enableRelicOcr = $relicOcrRequested -and $relicOcrAvailable -and -not $TestValidationReportOnly
-    if ($enableRelicOcr) {
-        Start-RelicChineseOcrHelper
-    }
-    elseif ($TestValidationReportOnly) {
-        Write-LauncherLog "Chinese relic OCR skipped during UI-only compatibility experiment"
-    }
-    elseif ($relicOcrRequested) {
-        Write-LauncherLog "Chinese relic OCR skipped because optional prerequisites are not installed"
-    }
-    else {
-        Write-LauncherLog "Chinese relic OCR disabled by saved setting or session default"
-        Stop-AlecaFrameOcrHelper -ProjectRoot $PSScriptRoot
-    }
+    $relicOcrRequested = Get-RelicOcrEnabled
+    $enableRelicOcr = Start-OptionalRelicOcr -Requested $relicOcrRequested -UiOnly $TestValidationReportOnly
 
     Get-Process -Name "Overwolf" -ErrorAction SilentlyContinue | Stop-Process
     Start-Sleep -Seconds 4
@@ -1022,13 +1058,8 @@ catch {
     exit 1
 }
 finally {
-    if ($ocrJobHandle) { $ocrJobHandle.Dispose(); $ocrJobHandle = $null }
-    if ($ocrHelperProcessId) { Stop-AlecaFrameOcrHelper -HelperProcessId $ocrHelperProcessId }
-    if ($ocrJobLeasePath) {
-        foreach ($lease in @($ocrJobLeasePath, "$ocrJobLeasePath.capture")) {
-            if (Test-Path -LiteralPath $lease) { Remove-Item -LiteralPath $lease -Force }
-        }
-    }
+    try { Stop-SessionOcr }
+    catch { Write-Warning "OCR 清理未完成，请检查工作进程。$($_.Exception.Message)" }
     if ($validationReportOnly -and $testSessionStarted) {
         try {
             Get-Process -Name "Overwolf" -ErrorAction SilentlyContinue | Stop-Process

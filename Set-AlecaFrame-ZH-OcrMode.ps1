@@ -13,7 +13,8 @@ $ErrorActionPreference = "Stop"
 if ($PSCmdlet.ParameterSetName -eq "Mode") {
     $Enabled = $Mode -eq "Enable"
 }
-$settingsPath = Join-Path $PSScriptRoot "AlecaFrame-ZH.settings.json"
+. (Join-Path $PSScriptRoot 'AlecaFrame-ZH-Compatibility.ps1')
+$settingsPath = Get-AlecaFrameSettingsPath -ProjectRoot $PSScriptRoot
 $settings = [pscustomobject]@{}
 if (Test-Path -LiteralPath $settingsPath) {
     $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -29,9 +30,9 @@ if ($settings.relicOcr -isnot [pscustomobject]) {
 }
 $settings.relicOcr | Add-Member -MemberType NoteProperty -Name enabled -Value $Enabled -Force
 
+New-Item -ItemType Directory -Path (Split-Path -Parent $settingsPath) -Force | Out-Null
 $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
 if (-not $Enabled) {
-    . (Join-Path $PSScriptRoot 'AlecaFrame-ZH-Compatibility.ps1')
     Stop-AlecaFrameOcrHelper -ProjectRoot $PSScriptRoot
 }
 $state = if ($Enabled) { "启用" } else { "关闭" }

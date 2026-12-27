@@ -319,21 +319,36 @@
     // Probe the refinement UI only for a current planner session.
     let lastProbeAt = 0;
     let wasWarframeFocused = false;
+    let lastHint = 0;
+    let misses = 0;
+    let plannerSession = "";
+    let probing = false;
     async function probeFocusedWarframe() {
       if (!capture.isFocused()) {
         wasWarframeFocused = false;
         return;
       }
       const now = Date.now();
-      if (conversionInProgress || now - lastSuccessfulConversionAt < 1200) return;
-      if (wasWarframeFocused && now - lastProbeAt < 2500) return;
+      if (probing || conversionInProgress || rewardNativeCaptureInProgress || now - lastSuccessfulConversionAt < 1200) return;
+      const hint = capture.hint("refinement");
+      let session;
+      try { session = localStorage.getItem(plannerStartedKey); } catch { return; }
+      if (!session) { plannerSession = ""; return; }
+      if (!wasWarframeFocused || session !== plannerSession || hint !== lastHint) misses = 0;
+      if (wasWarframeFocused && session === plannerSession && now - lastProbeAt < (misses >= 4 ? 12000 : 2500)) return;
       wasWarframeFocused = true;
+      lastHint = hint;
+      plannerSession = session;
       lastProbeAt = now;
       if (!hasCurrentPlannerResult()) return;
 
-      conversionInProgress = true;
+      // Do not mark a background probe as a native reward conversion. A
+      // simultaneous event-driven reward must still reach its callback.
+      probing = true;
       try {
         const result = await capture.capture(refinementProcessEndpoint);
+        if (result?.busy || result?.resourceLimited || conversionInProgress || rewardNativeCaptureInProgress) return;
+        misses = result?.success ? 0 : Math.min(4, misses + 1);
         if (result?.success && result.screenKind === "refinement" && result.outputPath) {
           lastSuccessfulConversionAt = Date.now();
           lastRefinementMatchAt = lastSuccessfulConversionAt;
@@ -349,7 +364,7 @@
       } catch (error) {
         audit("REFINEMENT_NATIVE_CAPTURE_OCR_FAILED", String(error?.message || error));
       } finally {
-        conversionInProgress = false;
+        probing = false;
       }
     }
     setInterval(probeFocusedWarframe, 400);

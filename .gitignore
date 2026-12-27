@@ -1,0 +1,11 @@
+# Local preferences, optional dependencies and generated files
+/AlecaFrame-ZH.settings.json
+/.tools/
+/pip/
+/item-translations.normalized.runtime.json
+/artifacts/
+*.log
+*.partial
+*.zip
+__pycache__/
+*.py[cod]

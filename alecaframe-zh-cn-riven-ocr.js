@@ -10,7 +10,10 @@
   const activeKey = "__alecaframeZhCnRivenOverlayActive";
   const chatResultKey = "__alecaframeZhCnRivenChatOverlayResult";
   const chatActiveKey = "__alecaframeZhCnRivenChatOverlayActive";
-  const idleProbeIntervalMs = 12000;
+  // Highlight events trigger an early check. Keep a slower fallback for
+  // reroll screens that do not emit item events.
+  const idleProbeIntervalMs = 30000;
+  let lastHint = 0;
   const activeProbeIntervalMs = 1600;
   // Chat-linked rivens are static, high-contrast single cards.  Opening them
   // does not need the two-frame safeguard used for dim reroll comparison
@@ -22,9 +25,7 @@
   // missing negative line.
   const warmupProbeIntervalMs = 700;
   const inactiveClearMs = 3200;
-  // Only immediately after Warframe regains focus, retry a blank early frame at
-  // the existing 700 ms warm-up cadence. This avoids the prior 12 s idle gap
-  // while keeping the normal idle capture cost unchanged.
+  // Retry a blank early frame briefly on focus or a new Riven highlight.
   const focusProbeWindowMs = 3000;
   let installed = false;
   let captureInProgress = false;
@@ -117,12 +118,15 @@
   }
 
   function usableTrait(trait) {
-    // Filters rank UI, polarity glyphs, card-frame numbers and other OCR noise.
-    return trait && typeof trait.text === "string" &&
-      /[\u4e00-\u9fff]/.test(trait.text) &&
-      Number.isFinite(Number(trait.value)) &&
-      trait.unit === "%" &&
-      (trait.sign === "+" || trait.sign === "-");
+    return isStatRow(trait) && (trait.sign === "+" || trait.sign === "-");
+  }
+
+  function isStatRow(trait) {
+    if (!trait || typeof trait.text !== "string" || !/[\u4e00-\u9fff]/.test(trait.text) ||
+        !Number.isFinite(Number(trait.value))) return false;
+    if (trait.unit === "%") return true;
+    if (trait.unit === "x") return trait.isMultiplier && /^对.+伤害$/.test(trait.text);
+    return !trait.unit && /^(?:穿透|初始连击|(?:攻击)?范围|连击持续时间|(?:招架|格挡)角度)$/.test(trait.text);
   }
 
   function canonicalTraitKey(text) {
@@ -132,7 +136,7 @@
     if (/^弹(?:匣(?:容|容量)?|厘|便容量?)/.test(value)) return "弹匣容量";
     if (/^多重(?:射|身|射击)?$/.test(value)) return "多重射击";
     if (/^暴击伤害?$/.test(value)) return "暴击伤害";
-    if (/^暴击(?:几|几率)?$/.test(value)) return "暴击几率";
+    if (/^暴击(?:几|几率|率)?$/.test(value)) return "暴击几率";
     if (/^伤害$/.test(value)) return "伤害";
     if (/^射速$/.test(value)) return "射速";
     if (/^触发(?:几率)?$/.test(value)) return "触发几率";
@@ -152,14 +156,9 @@
   function sanitizeCard(card) {
     if (!card) return null;
     const rawTraits = Array.isArray(card.traits) ? card.traits : [];
-    // Count every Chinese percentage row before filtering signs.  A row such
-    // as `50.5% 多重射击` is a real observed stat, but it is not safe to show
-    // until its +/- glyph has actually been read.
-    const observedTraitCount = rawTraits.filter(function (trait) {
-      return trait && typeof trait.text === "string" &&
-        /[\u4e00-\u9fff]/.test(trait.text) && trait.unit === "%" &&
-        Number.isFinite(Number(trait.value));
-    }).length;
+    // Keep incomplete rows from publishing a comparison until their signs
+    // have been read. Multipliers and unitless stats also occupy a row.
+    const observedTraitCount = rawTraits.filter(isStatRow).length;
     const traits = rawTraits
       .filter(usableTrait)
       .map(canonicalTrait);
@@ -325,44 +324,36 @@
     // A weak screenshot frequently contains only the highlighted card. It may
     // update that card's stats, but it must never redefine the two card slots.
     const inspected = parsed.cards.map(sanitizeCard).filter(Boolean);
-    // Update required stat-row counts before dropping cards with missing signs.
-    // This is deliberately separate from `incoming`: a card with zero signed
-    // rows is not displayable yet, but it still tells us that three rows must
-    // be present before the pair is ever published.
-    inspected.forEach(function (card) {
-      const key = cardIdentity(card);
-      if (key && card.weaponNameEnglishCandidate && Number(card.observedTraitCount || 0) > 0) {
-        expectedTraitCounts[key] = Math.max(Number(expectedTraitCounts[key] || 0), Number(card.observedTraitCount || 0));
-      }
-    });
-    const incoming = inspected.filter(function (card) { return card && card.detected; });
-    if (!incoming.length) return parsed;
-    // A one-card diagnostic snapshot is useful only after the actual two-card
-    // comparison has established its layout. Once a card is selected, the
-    // native UI exposes the arsenal details panel beside it; its percentage
-    // rows are not riven traits. Merging that snapshot would permanently add
-    // those panel rows to the selected card's stable cache.
-    const hasKnownPair = stableLayout.length === 2 && stableCards.length >= 2;
-    if (hasKnownPair && incoming.length < 2 && (!parsed.comparison || parsed.comparison.phase !== "reroll-comparison")) {
-      audit("RIVEN_SINGLE_CARD_SKIPPED", "phase=" + String(parsed.phase || "unknown") + " identity=" + cardIdentity(incoming[0]));
-      return Object.assign({}, parsed, { cards: stableLayout.slice() });
-    }
-    const currentWeapon = incoming[0].weaponNameEnglishCandidate;
-    if (stableCards.length && stableCards.some(function (card) {
-      return card.weaponNameEnglishCandidate !== currentWeapon;
-    })) {
+    const incoming = inspected.filter(card => card.detected);
+    const currentWeapon = incoming[0]?.weaponNameEnglishCandidate;
+    if (currentWeapon && stableCards.some(card => card.weaponNameEnglishCandidate !== currentWeapon)) {
       stableCards = [];
       stableLayout = [];
+      stableSelectedIdentity = "";
       expectedTraitCounts = Object.create(null);
     }
-
+    // Keep the last pair across a dim single-card frame, but never copy
+    // arsenal panel stats into a confirmed comparison.
+    if (stableLayout.length === 2 && incoming.length === 1 && parsed.phase !== "reroll-comparison") {
+      return Object.assign({}, parsed, { cards: stableLayout.slice() });
+    }
+    for (const card of inspected) {
+      const key = cardIdentity(card);
+      if (!key || !card.weaponNameEnglishCandidate || !card.observedTraitCount) continue;
+      const count = Math.max(expectedTraitCounts[key] || 0, card.observedTraitCount);
+      delete expectedTraitCounts[key];
+      expectedTraitCounts[key] = count;
+      const keys = Object.keys(expectedTraitCounts);
+      if (keys.length > 8) delete expectedTraitCounts[keys[0]];
+    }
+    if (!incoming.length) return parsed;
     incoming.forEach(function (card) {
       const index = stableCards.findIndex(function (saved) { return sameCardIdentity(saved, card); });
       const merged = mergeCard(index >= 0 ? stableCards[index] : null, card);
-      if (index >= 0) stableCards[index] = merged;
-      else stableCards.push(merged);
+      if (index >= 0) stableCards.splice(index, 1);
+      stableCards.push(merged);
     });
-    stableCards = stableCards.filter(function (card) { return card && card.detected; });
+    stableCards = stableCards.filter(card => card?.detected).slice(-4);
 
     // Only a complete frame may establish screen-side positions. cardIndex is
     // generated from title X coordinates by the OCR service: 0 = game left,
@@ -457,7 +448,7 @@
   function publish(result) {
     if (!result || !result.success || !result.parsed || !result.parsed.success) return false;
     // A detected single chat card must immediately switch the next probe to
-    // warm-up cadence, otherwise the second confirmation could wait 12 s.
+    // warm-up cadence to avoid waiting for the idle probe.
     lastCandidateAt = Date.now();
     if (publishChatLinkedRiven(result)) return true;
     const parsed = stabilize(result.parsed);
@@ -572,17 +563,21 @@
       }
       const resumedFromOtherWindow = !wasGameFocused;
       wasGameFocused = true;
-      if (resumedFromOtherWindow) focusProbeUntil = now + focusProbeWindowMs;
+      const hint = capture.hint("riven");
+      const highlighted = hint !== lastHint;
+      if (resumedFromOtherWindow || highlighted) focusProbeUntil = now + focusProbeWindowMs;
       const hasWarmCandidate = lastCandidateAt && now - lastCandidateAt < inactiveClearMs;
       const hasPublishedMatch = lastMatchAt && now - lastMatchAt < inactiveClearMs;
       const inFocusProbeWindow = now < focusProbeUntil;
       const interval = hasPublishedMatch ? activeProbeIntervalMs :
         (hasWarmCandidate || inFocusProbeWindow) ? warmupProbeIntervalMs : idleProbeIntervalMs;
       if (!resumedFromOtherWindow && now - lastCaptureAt < interval) return;
+      lastHint = hint;
       captureInProgress = true;
       lastCaptureAt = now;
       capture.capture(processEndpoint)
         .then(result => {
+          if (result?.busy) lastCaptureAt = now - idleProbeIntervalMs + warmupProbeIntervalMs;
           if (!publish(result)) clearIfInactive(Date.now());
         })
         .catch(error => audit("RIVEN_CAPTURE_OCR_FAILED", String(error?.message || error)))

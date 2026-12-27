@@ -789,6 +789,20 @@
     "Copies in your inventory": "仓库中的数量",
     "You have an order placed on warframe.market": "你已在 WF市场挂单",
     "Resulting item owned or mastered": "目标物品已拥有或已精通",
+    "Resulting item owned, mastered, or in Foundry": "目标物品已拥有、已精通或正在铸造",
+    "Any weapon part": "任意武器部件",
+    "Unverified": "未验证",
+    "Vanguard": "先锋",
+    "Void Relic": "虚空遗物",
+    "Lith Relic": "古纪遗物",
+    "Meso Relic": "前纪遗物",
+    "Neo Relic": "中纪遗物",
+    "Axi Relic": "后纪遗物",
+    "Requiem Relic": "安魂遗物",
+    "Remove any weapon part": "移除任意武器部件提醒",
+    "All needed": "全部需要保留",
+    "Cetus cycle": "希图斯昼夜周期",
+    "Faction control": "控制派系",
     "Crafting requirements could not be verified. This part is excluded from Safe to list.": "无法验证铸造需求。此部件不计入可安全挂单数量。",
     "Sell listings could not be verified. Sign in to warframe.market and let your orders sync. This part is excluded from Safe to list until its listings are verified.": "无法验证出售挂单。请登录 WF市场并同步订单。验证挂单前，此部件不计入可安全挂单数量。",
     "Remove this many copies from your sell listings to protect your crafting reserve and avoid listing more than you own.": "请从出售挂单中移除此数量，以保留铸造储备并避免挂单数量超过拥有数量。",
@@ -1317,6 +1331,7 @@
   });
 
   const dynamicRules = [
+    [/^([\d.,]+[KMB]?) to keep$/i, "需保留 $1"],
     [/^Positive (\d+)$/i, "正面词条 $1"],
     [/^Combination (\d+)$/i, "组合 $1"],
     [/^Recommended attribute combination: (.+)$/i, (_, grade) => `推荐词条组合：${translateString(grade)}`],
@@ -1410,7 +1425,13 @@
     "Jupiter": "木星", "Saturn": "土星", "Uranus": "天王星", "Neptune": "海王星",
     "Pluto": "冥王星", "Ceres": "谷神星", "Europa": "欧罗巴", "Eris": "阋神星",
     "Sedna": "赛德娜", "Phobos": "火卫一", "Deimos": "火卫二", "Lua": "月球",
-    "Void": "虚空", "Kuva Fortress": "赤毒要塞", "Zariman": "扎里曼"
+    "Void": "虚空", "Kuva Fortress": "赤毒要塞", "Zariman": "扎里曼",
+    "Duviri": "双衍王境", "Höllvania": "霍瓦尼亚", "Hollvania": "霍瓦尼亚",
+    "Dark Refractory, Deimos": "深溯池，火卫二", "Eris Mortem": "死之阋神星",
+    "Tau System": "Tau 星系", "Tau": "Tau 星系", "Fornax": "熔城", "Perita": "佩里塔",
+    "Olivine": "橄榄石", "Ooid": "卵石", "Garnet": "石榴石", "Silica": "硅石",
+    "Coral": "珊瑚石", "Basalt": "玄武岩", "Mayhem": "作乱", "Racket": "黑产",
+    "Void Cascade": "虚空覆涌"
   };
   // Scope display replacements to location controls; planet names can also be player names.
   const locationSelector = ".arbitrationHeroNode, .arbitrationSlotIdentity > span, .arbitrationNodeChoices strong, .arbitrationMiniSlot strong, .arbitrationTruncate, .arbitrationChip, #tabArbitrations .mainFilterGroup > div > button, #tabArbitrations .mainFilterChip, .worldArbitrationMission, .worldMission > span, .arbRunRowIdentity > strong, .arbRunReportHeading h3, .arbRunLibraryHeading > .arbRunCaptureState, .arbRunDeleteDetails > strong, .arbRunExpanded > .arbitrationFootnote";
@@ -2065,25 +2086,11 @@
   }
 
   function translateCompoundText(core) {
-    const relicQualityMatch = core.match(/^(Lith|Meso|Neo|Axi) ([A-Z]\d+) (Intact|Exceptional|Flawless|Radiant)$/i);
-    if (relicQualityMatch) {
-      const eraName = relicQualityMatch[1][0].toUpperCase() + relicQualityMatch[1].slice(1).toLowerCase();
-      const qualityName = relicQualityMatch[3][0].toUpperCase() + relicQualityMatch[3].slice(1).toLowerCase();
-      const era = translations[eraName] || getDisplayOnlyItemTranslation(eraName);
-      const quality = translations[qualityName] || getDisplayOnlyItemTranslation(qualityName);
-      return era && quality ? `${era} ${relicQualityMatch[2]} ${quality}` : null;
-    }
-
-    const relicMatch = core.match(/^(Lith|Meso|Neo|Axi) ([A-Z]\d+) Relic$/i);
-    if (relicMatch) {
-      const era = translations[relicMatch[1][0].toUpperCase() + relicMatch[1].slice(1).toLowerCase()];
-      return era ? `${era} ${relicMatch[2]} 遗物` : null;
-    }
-
-    const relicNameMatch = core.match(/^(Lith|Meso|Neo|Axi) ([A-Z]\d+)$/i);
-    if (relicNameMatch) {
-      const era = translations[relicNameMatch[1][0].toUpperCase() + relicNameMatch[1].slice(1).toLowerCase()];
-      return era ? `${era} ${relicNameMatch[2]}` : null;
+    const relic = core.match(/^(Lith|Meso|Neo|Axi|Vanguard|Requiem) ([A-Z]\d+|I{1,3}|IV)(?: (Relic|Intact|Exceptional|Flawless|Radiant))?$/i);
+    if (relic) {
+      const era = { lith: "古纪", meso: "前纪", neo: "中纪", axi: "后纪", vanguard: "先锋", requiem: "安魂" }[relic[1].toLowerCase()];
+      const tier = { relic: "遗物", intact: "完整", exceptional: "优良", flawless: "无瑕", radiant: "光辉" }[relic[3]?.toLowerCase()];
+      return [era, relic[2].toUpperCase(), tier].filter(Boolean).join(" ");
     }
 
     const part = Object.keys(compoundPartTranslations).find(candidate => core.endsWith(` ${candidate}`));
@@ -2163,7 +2170,10 @@
 
   function translateLocationText(value, element) {
     if (!value || value.includes("{{") || value.includes("}}") || !element.closest(locationSelector)) return value;
-    return value.replace(locationPattern, english => locationDictionary[english.toLowerCase().replace(/\s+/g, " ")]);
+    return value.replace(locationPattern, (english, offset) => {
+      if (/^tau$/i.test(english) && /^\s*星系/.test(value.slice(offset + english.length))) return english;
+      return locationDictionary[english.toLowerCase().replace(/\s+/g, " ")];
+    });
   }
 
   function translateLocationNode(node) {

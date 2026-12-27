@@ -21,9 +21,7 @@ if (!translationsPath || !ocrScriptPath || !outputDirectory || !captureScriptPat
 fs.mkdirSync(outputDirectory, { recursive: true });
 const auditPath = path.join(outputDirectory, "bridge-audit.log");
 const latestRewardPath = path.join(outputDirectory, "latest-reward.json");
-// This is intentionally independent from reward and relic-planner state.
-// Riven OCR is diagnostic-only until a real Chinese reroll card sample has
-// been captured and its line layout has been validated.
+// Explicit diagnostic captures are separate from automatic in-memory probes.
 const latestRivenPath = path.join(outputDirectory, "latest-riven.json");
 const rivenCrop = Object.freeze({
   relative: true,
@@ -153,15 +151,12 @@ function saveRewardNames(rewards, source) {
   return true;
 }
 
-// The launcher may clear the runtime output directory while the helper is
-// running, so retain the OCR input next to the stable worker script instead.
-const normalizedTranslationsPath = path.join(path.dirname(ocrScriptPath), "item-translations.normalized.runtime.json");
+// Keep generated OCR data in the per-user state directory, outside the project.
+const normalizedTranslationsPath = path.join(outputDirectory, "item-translations.normalized.runtime.json");
 const itemSource = fs.readFileSync(translationsPath, "utf8");
 const itemContext = { window: {} };
 vm.runInNewContext(itemSource, itemContext, { filename: translationsPath });
-const normalizedTranslations = JSON.stringify(
-  Object.entries(itemContext.window.__ALECAFRAME_ZH_CN_ITEMS__)
-);
+let wroteTranslations = false;
 const translationEntries = Object.entries(itemContext.window.__ALECAFRAME_ZH_CN_ITEMS__);
 
 function normalizeText(value) {
@@ -360,15 +355,14 @@ const jobLeasePath = process.env.ALECAFRAME_OCR_JOB_LEASE || "";
 let modelAllowed = !jobLeasePath;
 const auxiliaryChildren = new Set();
 const minimumFreeBytes = Math.max(512 * 1024 * 1024, os.totalmem() * 0.03);
+const paddleHome = process.env.PADDLE_HOME || path.join(path.dirname(paddleWorkerPath), ".tools", "paddleocr-home");
 const paddleManager = new OcrWorkerManager({
   pythonPath: paddlePythonPath, workerPath: paddleWorkerPath, audit,
   minimumFreeBytes,
   privateLimitBytes: Number(process.env.ALECAFRAME_OCR_PRIVATE_LIMIT_MB || 1536) * 1024 * 1024,
   env: {
     ...process.env,
-    HOME: path.join(path.dirname(paddleWorkerPath), ".tools", "paddleocr-home"),
-    USERPROFILE: path.join(path.dirname(paddleWorkerPath), ".tools", "paddleocr-home"),
-    PADDLE_HOME: path.join(path.dirname(paddleWorkerPath), ".tools", "paddleocr-home"),
+    HOME: paddleHome, USERPROFILE: paddleHome, PADDLE_HOME: paddleHome, XDG_CACHE_HOME: paddleHome,
     FLAGS_use_mkldnn: "0", OMP_NUM_THREADS: "2", MKL_NUM_THREADS: "2"
   }
 });
@@ -759,12 +753,12 @@ async function resolvePaddleRewardsWithTitleCrops(result, imagePath) {
 }
 
 function ensureTranslationsFile() {
-  // The patch launcher can rebuild the state directory while the helper is
-  // alive. Re-create this worker input immediately before every OCR request.
-  fs.writeFileSync(normalizedTranslationsPath, normalizedTranslations, "utf8");
+  fs.mkdirSync(outputDirectory, { recursive: true });
+  if (!wroteTranslations || !fs.existsSync(normalizedTranslationsPath)) {
+    fs.writeFileSync(normalizedTranslationsPath, JSON.stringify(translationEntries), "utf8");
+    wroteTranslations = true;
+  }
 }
-
-ensureTranslationsFile();
 
 function sendJson(response, status, body) {
   response.writeHead(status, {
@@ -924,10 +918,10 @@ function parseRivenCardLines(lines, titleLine = null, cardIndex = 0) {
     }
     // Faction damage uses `x1.55 对 Grineer 的伤害` rather than a percentage.
     // Preserve the newly spliced Orokin, Techrot, and Scaldra variants too.
-    const multiplierTrait = text.match(/^x\s*(\d+(?:\.\d+)?)\s*(对\s*(?:Grineer|Corpus|Infested|Orokin|Techrot|Scaldra|奥罗金|科腐者|科技细胞|科技腐化体|斯卡尔德拉|斯卡尔德|斯卡尔达)\s*的?伤害)$/i);
+    const multiplierTrait = text.match(/^[x×]\s*(\d+(?:\.\d+)?)\s*(对\s*(?:Grineer|Corpus|Infested|Orokin|Techrot|Scaldra|奥罗金|炽蛇军|科腐者|科技细胞|科技腐化体|斯卡尔德拉|斯卡尔德|斯卡尔达)\s*的?伤害)$/i);
     if (multiplierTrait) {
       traits.push({
-        sign: "+", value: Number(multiplierTrait[1]), unit: "x",
+        sign: Number(multiplierTrait[1]) < 1 ? "-" : "+", value: Number(multiplierTrait[1]), unit: "x",
         text: multiplierTrait[2].replace(/\s+/g, "").replace("的伤害", "伤害"),
         raw: text, confidence: line.confidence, signRecognized: true, isMultiplier: true
       });
@@ -1024,6 +1018,11 @@ function resolvePaddleRivenDiagnostic(lines) {
   };
 }
 
+function parseRivenProbe(workerResult) {
+  const lines = normalizeRivenLines(workerResult);
+  return { lines, parsed: resolvePaddleRivenDiagnostic(lines) };
+}
+
 async function processRivenScreenshot(imagePath) {
   if (!fs.existsSync(imagePath)) {
     return { success: false, reason: "Riven screenshot file disappeared before OCR could read it." };
@@ -1041,8 +1040,7 @@ async function processRivenScreenshot(imagePath) {
     if (!workerResult || !workerResult.success) {
       return { success: false, reason: workerResult && workerResult.reason || "Paddle could not read the riven crop." };
     }
-    const lines = normalizeRivenLines(workerResult);
-    const parsed = resolvePaddleRivenDiagnostic(lines);
+    const { lines, parsed } = parseRivenProbe(workerResult);
     const result = {
       success: true,
       screenKind: "riven-diagnostic",
@@ -1211,13 +1209,7 @@ async function processRefinementScreenshot(imagePath) {
   }
   return withScreenshotInput(snapshotPath, async () => {
     trimDiagnosticScreenshots();
-    const paddleProbe = await runPaddleWorker(snapshotPath, {
-      left: 0,
-      top: 0,
-      right: 0.38,
-      bottom: 0.40,
-      relative: true
-    });
+    const paddleProbe = await runPaddleWorker(snapshotPath, refinementCrop);
     if (paddleProbe?.resourceLimited) return paddleProbe;
     // The relative crop contains only the title and era grid. This avoids
     // treating unrelated gameplay text as an era label and keeps the resident
@@ -1249,6 +1241,10 @@ async function processRefinementScreenshot(imagePath) {
   });
 }
 
+// One definition of each region drives both the Overwolf crop and validation
+// of the incoming byte count. The browser never gets to choose worker paths.
+const refinementCrop = Object.freeze({ relative: true, left: 0, top: 0, right: 0.38, bottom: 0.40 });
+const probeCrops = new Map([["riven", rivenCrop], ["refinement", refinementCrop]]);
 const maxFrameBytes = 16 * 1024 * 1024;
 let automaticCaptureActive = false;
 
@@ -1264,17 +1260,103 @@ function captureAllowed() {
   }
 }
 
-async function readRequestBytes(request, maximum) {
+function probeRegion(query) {
+  const rect = probeCrops.get(query.get("kind"));
+  const screenWidth = Number(query.get("width"));
+  const screenHeight = Number(query.get("height"));
+  if (!rect || !Number.isInteger(screenWidth) || !Number.isInteger(screenHeight) ||
+      screenWidth < 320 || screenHeight < 200 || screenWidth > 16384 || screenHeight > 16384 ||
+      screenWidth * screenHeight > 40000000) return null;
+  const x = Math.floor(rect.left * screenWidth);
+  const y = Math.floor(rect.top * screenHeight);
+  const cropWidth = Math.floor(rect.right * screenWidth) - x;
+  const cropHeight = Math.floor(rect.bottom * screenHeight) - y;
+  const scale = Math.min(1, 1920 / cropWidth, 1440 / cropHeight);
+  return { screenWidth, screenHeight, x, y, cropWidth, cropHeight,
+    width: Math.round(cropWidth * scale), height: Math.round(cropHeight * scale) };
+}
+
+function probeAllowed() {
+  if (!captureAllowed()) return false;
+  if (paddleManager.canProbe()) return true;
+  // A previous memory pause may have released the model. Restart once safe,
+  // without admitting a screenshot during warmup or a restart cooldown.
+  if (paddleManager.status().state === "idle") {
+    paddleManager.ensureWorker().catch(error => audit("PADDLE_START_FAILED", error.message));
+  }
+  return false;
+}
+
+// A warm-up or active request is temporary contention. Keep existing native
+// handles alive in this case. Only a resource stop requires releasing them.
+function denyCapture(response) {
+  const state = paddleManager.status().state;
+  const busy = automaticCaptureActive || state === "busy" || state === "starting";
+  return sendJson(response, busy ? 409 : 503, { success: false, ready: false, busy, resourceLimited: !busy });
+}
+
+async function finishProbe(kind, result) {
+  if (!result?.success) return result || { success: false };
+  if (kind === "riven") {
+    const { parsed } = parseRivenProbe(result);
+    return { success: true, screenKind: "riven-diagnostic",
+      imageWidth: result.imageWidth, imageHeight: result.imageHeight, parsed };
+  }
+
+  // A miss is ordinary gameplay. No Windows OCR retry or diagnostic image.
+  const match = resolvePaddleRefinement(result);
+  if (!match) return { success: false };
+  const scale = Math.min(1, 2560 / result.imageWidth, 1440 / result.imageHeight);
+  const canvasSize = [Math.round(result.imageWidth * scale), Math.round(result.imageHeight * scale)];
+  // Native AlecaFrame needs only the two English landmarks. Reuse a clean
+  // marker at this aspect ratio without storing the player's screenshot.
+  const outputPath = path.join(outputDirectory, "refinement-paddle-marker-" + canvasSize.join("x") + ".png");
+  if (!fs.existsSync(outputPath) || !fs.statSync(outputPath).size) {
+    const marker = await runPaddleWorker(null, null, { mode: "refinement-landmark", outputPath, canvasSize });
+    if (!marker?.success) return marker || { success: false };
+    trimDiagnosticScreenshots();
+  }
+  return { ...match, outputPath };
+}
+
+async function handleProbe(request, response, query) {
+  const region = probeRegion(query);
+  const size = region && region.width * region.height;
+  if (request.headers["content-type"] !== "application/octet-stream" ||
+      !size || Number(request.headers["content-length"]) !== size) {
+    request.resume();
+    return sendJson(response, 400, { success: false, reason: "Invalid probe dimensions or byte count." });
+  }
+  if (!probeAllowed()) {
+    request.resume();
+    return denyCapture(response);
+  }
+  automaticCaptureActive = true;
+  try {
+    const bytes = await readRequestBytes(request, size, true);
+    const result = await finishProbe(query.get("kind"), await paddleManager.runProbe(bytes, region));
+    return sendJson(response, result.resourceLimited ? 503 : 200, result);
+  } catch (error) {
+    if (!response.destroyed && !response.headersSent) sendJson(response, 400, { success: false, reason: error.message });
+  } finally {
+    automaticCaptureActive = false;
+  }
+}
+
+async function readRequestBytes(request, maximum, exact = false) {
   const chunks = [];
+  const output = exact ? Buffer.allocUnsafe(maximum) : null;
   let length = 0;
   request.setTimeout(8000, () => request.destroy());
   try {
     for await (const chunk of request) {
       length += chunk.length;
       if (length > maximum) throw new Error("OCR input exceeds its size limit.");
-      chunks.push(chunk);
+      if (exact) chunk.copy(output, length - chunk.length);
+      else chunks.push(chunk);
     }
-    return Buffer.concat(chunks, length);
+    if (exact && length !== maximum) throw new Error("Incomplete OCR upload.");
+    return output || Buffer.concat(chunks, length);
   } finally {
     request.setTimeout(0);
   }
@@ -1283,7 +1365,7 @@ async function readRequestBytes(request, maximum) {
 const nativeScreenshotRoutes = new Map([
   ["/process-riven", ["RIVEN", processRivenScreenshot]],
   ["/process-refinement", ["REFINEMENT", processRefinementScreenshot]],
-  ["/process-reward", ["REWARD", (filePath) => processScreenshot(filePath, true, 1, false)]]
+  ["/process-reward", ["REWARD", (filePath, temporary) => processScreenshot(filePath, !temporary, 1, false)]]
 ]);
 
 async function processNativeRequest(request, response, [kind, recognize]) {
@@ -1293,10 +1375,11 @@ async function processNativeRequest(request, response, [kind, recognize]) {
     const jpeg = request.headers["content-type"] === "image/jpeg";
     const data = jpeg ? null : JSON.parse((await readRequestBytes(request, 16384)).toString("utf8"));
     let filePath = data?.path;
+    const probe = probeCrops.get(kind.toLowerCase());
     if (jpeg || data?.foreground === true) {
-      if (!captureAllowed()) {
+      if (!(probe ? probeAllowed() : captureAllowed())) {
         if (jpeg) request.resume();
-        return sendJson(response, 503, { success: false, resourceLimited: true });
+        return denyCapture(response);
       }
       automaticCaptureActive = acquired = true;
       if (jpeg) {
@@ -1305,7 +1388,7 @@ async function processNativeRequest(request, response, [kind, recognize]) {
           request.resume();
           return sendJson(response, 413, { success: false, reason: "Invalid JPEG upload size." });
         }
-        const frame = await readRequestBytes(request, size);
+        const frame = await readRequestBytes(request, size, true);
         if (frame.length !== size || frame.readUInt16BE(0) !== 0xffd8 ||
             frame.readUInt16BE(size - 2) !== 0xffd9) {
           return sendJson(response, 400, { success: false, reason: "Invalid JPEG frame." });
@@ -1323,8 +1406,10 @@ async function processNativeRequest(request, response, [kind, recognize]) {
       return sendJson(response, 400, { success: false, reason: "Screenshot path is invalid." });
     }
     audit(kind + "_NATIVE_PROCESS", jpeg ? "buffer" : temporaryPath ? "foreground" : "file");
-    const result = await recognize(filePath);
-    return sendJson(response, 200, result);
+    const result = temporaryPath && probe
+      ? await finishProbe(kind.toLowerCase(), await runPaddleWorker(filePath, probe))
+      : await recognize(filePath, Boolean(temporaryPath));
+    return sendJson(response, result?.resourceLimited ? 503 : 200, result);
   } catch (error) {
     if (!response.destroyed && !response.headersSent) {
       sendJson(response, 400, { success: false, reason: error.message });
@@ -1335,6 +1420,21 @@ async function processNativeRequest(request, response, [kind, recognize]) {
       catch (error) { audit("OCR_UPLOAD_CLEANUP_FAILED", error.code); }
     }
     if (acquired) automaticCaptureActive = false;
+  }
+}
+
+async function withJsonBody(request, response, handle) {
+  const limit = 16 * 1024;
+  if (Number(request.headers["content-length"]) > limit) {
+    request.resume();
+    return sendJson(response, 413, { success: false, reason: "OCR request exceeds its size limit." });
+  }
+  try {
+    const data = JSON.parse((await readRequestBytes(request, limit)).toString("utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected a JSON object.");
+    await handle(data);
+  } catch (error) {
+    if (!response.destroyed && !response.headersSent) sendJson(response, 400, { success: false, reason: error.message });
   }
 }
 
@@ -1353,9 +1453,20 @@ const server = http.createServer((request, response) => {
   if (request.method === "GET" && request.url === "/health") {
     return sendJson(response, 200, { ready: !shuttingDown && modelAllowed, pid: process.pid, worker: paddleManager.status(), auxiliary: auxiliaryChildren.size });
   }
+  if (request.method === "GET" && request.url.startsWith("/capture-permit?")) {
+    const query = new URLSearchParams(request.url.split("?")[1]);
+    const foreground = query.get("foreground") === "1" && probeCrops.has(query.get("kind"));
+    const region = foreground ? null : probeRegion(query);
+    if (!region && !foreground) return sendJson(response, 400, { ready: false });
+    if (!probeAllowed()) return denyCapture(response);
+    return sendJson(response, 200, { ready: true, region });
+  }
+  if (request.method === "POST" && request.url.startsWith("/probe?")) {
+    return handleProbe(request, response, new URLSearchParams(request.url.split("?")[1]));
+  }
   if (request.method === "GET" && request.url === "/capture-permit") {
-    const ready = captureAllowed();
-    return sendJson(response, ready ? 200 : 503, { ready });
+    if (!captureAllowed()) return denyCapture(response);
+    return sendJson(response, 200, { ready: true });
   }
   if (request.method === "GET" && request.url === "/latest-reward") {
     try {
@@ -1384,44 +1495,10 @@ const server = http.createServer((request, response) => {
     }
   }
   if (request.method === "POST" && request.url === "/audit") {
-    let body = "";
-    request.setEncoding("utf8");
-    request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
-      try {
-        const data = JSON.parse(body);
-        audit(`BROWSER_${String(data.event || "UNKNOWN")}`, String(data.detail || ""));
-      } catch {
-        audit("BROWSER_INVALID_AUDIT");
-      }
+    return withJsonBody(request, response, data => {
+      audit("BROWSER_" + String(data.event || "UNKNOWN"), String(data.detail || ""));
       sendJson(response, 200, { success: true });
     });
-    return;
-  }
-  if (request.method === "POST" && request.url === "/audit-riven-native") {
-    let body = "";
-    request.setEncoding("utf8");
-    request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
-      try {
-        const data = JSON.parse(body);
-        const diagnosticPath = path.join(
-          outputDirectory,
-          data && data.phase === "history-grade-readonly"
-            ? "latest-riven-history-diagnostic.json"
-            : data && data.phase === "chat-native-readonly"
-              ? "latest-riven-chat-native-diagnostic.json"
-              : "latest-riven-native-diagnostic.json"
-        );
-        fs.writeFileSync(diagnosticPath, JSON.stringify(data, null, 2), "utf8");
-        audit("RIVEN_NATIVE_DIAGNOSTIC", String(data && data.weaponName || "unknown"));
-        sendJson(response, 200, { success: true });
-      } catch (error) {
-        audit("RIVEN_NATIVE_DIAGNOSTIC_FAILED", error.message);
-        sendJson(response, 400, { success: false, reason: error.message });
-      }
-    });
-    return;
   }
   if (request.method === "POST" && request.url === "/clear-reward") {
     try {
@@ -1444,19 +1521,10 @@ const server = http.createServer((request, response) => {
     }
   }
   if (request.method === "POST" && request.url === "/publish-reward") {
-    let body = "";
-    request.setEncoding("utf8");
-    request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
-      try {
-        const data = JSON.parse(body);
-        const saved = saveRewardNames(data && data.rewards, "browser");
-        sendJson(response, saved ? 200 : 400, { success: saved });
-      } catch {
-        sendJson(response, 400, { success: false });
-      }
+    return withJsonBody(request, response, data => {
+      const saved = saveRewardNames(data.rewards, "browser");
+      sendJson(response, saved ? 200 : 400, { success: saved });
     });
-    return;
   }
   if (request.method === "POST" && request.url === "/capture") {
     return captureForegroundWarframe().then(async (capture) => {
@@ -1488,19 +1556,14 @@ const server = http.createServer((request, response) => {
       return sendJson(response, 200, result);
     });
   }
-  if (request.method === "POST" && request.url === "/debug-process-reward") {
-    let body = "";
-    request.setEncoding("utf8");
-    request.on("data", (chunk) => { body += chunk; });
-    request.on("end", async () => {
-      try {
-        const data = JSON.parse(body);
-        if (!data.path || typeof data.path !== "string" || !fs.existsSync(data.path)) {
-          return sendJson(response, 400, { success: false, reason: "Reward screenshot path is invalid." });
-        }
+  if (request.method === "POST" && (request.url === "/process" || request.url === "/debug-process-reward")) {
+    return withJsonBody(request, response, async data => {
+      if (!data.path || typeof data.path !== "string" || !fs.existsSync(data.path)) {
+        return sendJson(response, 400, { success: false, reason: "Screenshot path is invalid." });
+      }
+      if (request.url === "/debug-process-reward") {
         const workerResult = await runPaddleWorker(data.path);
         const parsed = await resolvePaddleRewardsWithTitleCrops(workerResult, data.path);
-        audit("PADDLE_REWARD_DEBUG", parsed ? parsed.replacements.join(" | ") : "no complete result");
         return sendJson(response, 200, {
           success: Boolean(parsed),
           parsed: parsed ? parsed.replacements : [],
@@ -1508,34 +1571,13 @@ const server = http.createServer((request, response) => {
           imageWidth: workerResult.imageWidth,
           imageHeight: workerResult.imageHeight
         });
-      } catch (error) {
-        return sendJson(response, 400, { success: false, reason: error.message });
       }
-    });
-    return;
-  }
-  if (request.method !== "POST" || request.url !== "/process") {
-    return sendJson(response, 404, { success: false });
-  }
-  let body = "";
-  request.setEncoding("utf8");
-  request.on("data", (chunk) => { body += chunk; });
-  request.on("end", async () => {
-    try {
-      const data = JSON.parse(body);
-      if (!data.path || typeof data.path !== "string" || !fs.existsSync(data.path)) {
-        audit("INVALID_PATH", String(data.path || ""));
-        return sendJson(response, 400, { success: false, reason: "Screenshot path is invalid." });
-      }
-      audit("PROCESS", data.path);
       const result = await processScreenshot(data.path);
       audit(result.success ? "MATCH" : "NO_MATCH", result.era || result.reason || "");
       return sendJson(response, 200, result);
-    } catch {
-      audit("INVALID_REQUEST");
-      return sendJson(response, 400, { success: false, reason: "Request format is invalid." });
-    }
-  });
+    });
+  }
+  return sendJson(response, 404, { success: false });
 });
 
 server.listen(port, "127.0.0.1", () => {
